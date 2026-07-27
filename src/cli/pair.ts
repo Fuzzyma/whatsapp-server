@@ -5,6 +5,7 @@ import makeWASocket, {
   type WASocket
 } from "baileys";
 import pino from "pino";
+import QRCode from "qrcode";
 import qrcode from "qrcode-terminal";
 import { loadConfig } from "../config.js";
 import { runMigrations } from "../db/migrate.js";
@@ -33,6 +34,7 @@ function statusCode(error: unknown): number | undefined {
 }
 
 const phone = argument("--phone");
+const qrFile = argument("--qr-file");
 if (phone && !/^\d{6,15}$/.test(phone)) {
   throw new Error("--phone must be an E.164 number containing digits only");
 }
@@ -88,11 +90,24 @@ const paired = new Promise<void>((resolve, reject) => {
     current.ev.on("connection.update", (update) => {
       if (update.qr && !phone && update.qr !== qrPrinted) {
         qrPrinted = update.qr;
-        qrcode.generate(update.qr, { small: true }, (code) => {
-          process.stdout.write(
-            `Scan this QR code from WhatsApp → Linked devices:\n${code}\n`
-          );
-        });
+        if (qrFile) {
+          void QRCode.toFile(qrFile, update.qr, {
+            type: "png",
+            width: 640,
+            margin: 4,
+            errorCorrectionLevel: "L"
+          })
+            .then(() =>
+              process.stdout.write(`WhatsApp pairing QR written to ${qrFile}\n`)
+            )
+            .catch(reject);
+        } else {
+          qrcode.generate(update.qr, { small: true }, (code) => {
+            process.stdout.write(
+              `Scan this QR code from WhatsApp → Linked devices:\n${code}\n`
+            );
+          });
+        }
       }
       if (
         phone &&

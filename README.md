@@ -32,8 +32,10 @@ messaging.
    docker compose run --rm api node dist/cli/pair.js
    ```
 
-   Append `--phone 15551234567` to the pairing command for a phone pairing
-   code instead of a QR code. The API service must be stopped while pairing.
+   Append `--phone 15551234567` for a phone pairing code, or
+   `--qr-file /path/to/qr.png` to write a scannable QR image. When pairing
+   inside Docker, mount the QR file's parent directory into the one-off
+   container. The API service must be stopped while pairing.
 
 5. Start the service:
 
