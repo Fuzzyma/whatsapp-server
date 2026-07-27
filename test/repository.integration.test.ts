@@ -1,0 +1,100 @@
+import { randomUUID } from "node:crypto";
+import type pg from "pg";
+import { runMigrations } from "../src/db/migrate.js";
+import { createPool } from "../src/db/pool.js";
+import { Repository } from "../src/db/repository.js";
+import type { NormalizedMessage } from "../src/domain/types.js";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const describeDatabase = databaseUrl ? describe : describe.skip;
+
+describeDatabase("PostgreSQL repository", () => {
+  let pool: pg.Pool;
+  let repository: Repository;
+  const chatId = `integration-${randomUUID()}@s.whatsapp.net`;
+
+  beforeAll(async () => {
+    pool = createPool(databaseUrl!);
+    await runMigrations(pool);
+    repository = new Repository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.query("DELETE FROM event_outbox WHERE payload->>'chatId'=$1", [
+      chatId
+    ]);
+    await pool.query("DELETE FROM messages WHERE chat_jid=$1", [chatId]);
+    await pool.end();
+  });
+
+  function message(id: string, text: string, timestamp: Date): NormalizedMessage {
+    return {
+      id: randomUUID(),
+      whatsappId: id,
+      chatId,
+      senderId: chatId,
+      participantId: null,
+      direction: "incoming",
+      type: "conversation",
+      text,
+      caption: null,
+      replyToWhatsappId: null,
+      sentAt: timestamp,
+      receivedAt: timestamp,
+      deliveryStatus: null,
+      hasMedia: false,
+      mediaMimeType: null,
+      mediaFileName: null,
+      mediaSize: null,
+      rawMessage: { key: { id, remoteJid: chatId } }
+    };
+  }
+
+  it("stores, searches, paginates, emits, and tombstones messages", async () => {
+    const first = await repository.storeMessage(
+      message("integration-1", "alpha project update", new Date("2026-01-01T00:00:00Z")),
+      "message.created"
+    );
+    await repository.storeMessage(
+      message("integration-2", "unrelated text", new Date("2026-01-02T00:00:00Z"))
+    );
+
+    expect(first.event).toMatchObject({
+      type: "message.created",
+      data: { chatId }
+    });
+
+    const latestPage = await repository.listMessages({
+      chatId,
+      limit: 1
+    });
+    expect(latestPage.items).toHaveLength(1);
+    expect(latestPage.nextCursor).toBeTruthy();
+    const secondPage = await repository.listMessages({
+      chatId,
+      limit: 1,
+      cursor: latestPage.nextCursor!
+    });
+    expect(secondPage.items[0]?.whatsappId).toBe("integration-1");
+
+    const search = await repository.searchMessages({
+      query: "project update",
+      sort: "relevance",
+      chatId,
+      limit: 10
+    });
+    expect(search.items.map((item) => item.whatsappId)).toEqual([
+      "integration-1"
+    ]);
+
+    const events = await repository.listEvents(first.event!.sequence - 1, 10);
+    expect(events.some((event) => event.id === first.event!.id)).toBe(true);
+
+    const deleted = await repository.tombstoneMessage(chatId, "integration-1");
+    expect(deleted?.type).toBe("message.deleted");
+    const hidden = await repository.listMessages({ chatId, limit: 10 });
+    expect(hidden.items.map((item) => item.whatsappId)).not.toContain(
+      "integration-1"
+    );
+  });
+});

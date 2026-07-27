@@ -1,0 +1,207 @@
+import { once } from "node:events";
+import { SignJWT } from "jose";
+import pino from "pino";
+import WebSocket from "ws";
+import type { AppConfig } from "../src/config.js";
+import type { Repository } from "../src/db/repository.js";
+import type { ApiEvent } from "../src/domain/types.js";
+import { EventHub } from "../src/events/hub.js";
+import { buildServer } from "../src/server.js";
+import type { WhatsAppService } from "../src/whatsapp/types.js";
+
+const secret = new Uint8Array(Buffer.alloc(32, 9));
+const config: AppConfig = {
+  nodeEnv: "test",
+  databaseUrl: "postgres://unused",
+  apiSharedSecret: secret,
+  waAuthEncryptionKey: Buffer.alloc(32, 8),
+  host: "127.0.0.1",
+  port: 3000,
+  logLevel: "silent",
+  messageRetentionDays: 90,
+  eventRetentionDays: 7,
+  maxMediaBytes: 25 * 1024 * 1024,
+  rateLimitMax: 1_000,
+  rateLimitWindow: "1 minute"
+};
+
+async function accessToken(): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT({})
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuer("whatsapp-api-client")
+    .setAudience("whatsapp-api")
+    .setSubject("trusted-client")
+    .setIssuedAt(now)
+    .setNotBefore(now)
+    .setExpirationTime(now + 30)
+    .sign(secret);
+}
+
+function dependencies() {
+  const repository = {
+    ping: vi.fn().mockResolvedValue(true),
+    listChats: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    listMessages: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    searchMessages: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    getMessage: vi.fn().mockResolvedValue(null),
+    listEvents: vi.fn().mockResolvedValue([]),
+    getIdempotency: vi.fn().mockResolvedValue(null),
+    beginIdempotency: vi.fn().mockResolvedValue(true),
+    completeIdempotency: vi.fn().mockResolvedValue(undefined)
+  } as unknown as Repository;
+  const whatsapp: WhatsAppService = {
+    getStatus: () => ({
+      state: "connected",
+      paired: true,
+      syncProgress: 100,
+      syncComplete: true,
+      lastError: null
+    }),
+    sendText: vi.fn().mockResolvedValue({
+      id: "00000000-0000-4000-8000-000000000010",
+      whatsappId: "wa-sent-1",
+      chatId: "15551234567@s.whatsapp.net",
+      senderId: null,
+      participantId: null,
+      direction: "outgoing",
+      type: "conversation",
+      text: "hello",
+      caption: null,
+      replyToWhatsappId: null,
+      sentAt: "2026-01-01T00:00:00.000Z",
+      receivedAt: "2026-01-01T00:00:00.000Z",
+      editedAt: null,
+      deletedAt: null,
+      deliveryStatus: null,
+      hasMedia: false,
+      media: null
+    }),
+    sendMedia: vi.fn().mockResolvedValue({
+      id: "00000000-0000-4000-8000-000000000011"
+    }),
+    downloadMedia: vi.fn()
+  } as unknown as WhatsAppService;
+  return {
+    config,
+    repository,
+    whatsapp,
+    eventHub: new EventHub(),
+    logger: pino({ level: "silent" })
+  };
+}
+
+describe("HTTP authentication", () => {
+  it("leaves health checks public and protects API routes", async () => {
+    const app = await buildServer(dependencies());
+    expect((await app.inject({ url: "/health/live" })).statusCode).toBe(200);
+    const unauthorized = await app.inject({ url: "/v1/status" });
+    expect(unauthorized.statusCode).toBe(401);
+    expect(unauthorized.json().error.code).toBe("AUTHENTICATION_REQUIRED");
+
+    const authorized = await app.inject({
+      url: "/v1/status",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect(authorized.statusCode).toBe(200);
+    expect(authorized.json().state).toBe("connected");
+    await app.close();
+  });
+
+  it("also protects generated documentation", async () => {
+    const app = await buildServer(dependencies());
+    expect((await app.inject({ url: "/v1/docs" })).statusCode).toBe(401);
+    const response = await app.inject({
+      url: "/v1/docs",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect([200, 302]).toContain(response.statusCode);
+    const specification = await app.inject({
+      url: "/v1/docs/json",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect(specification.statusCode).toBe(200);
+    expect(
+      Object.values(
+        specification.json().components.schemas as Record<
+          string,
+          { properties?: Record<string, unknown> }
+        >
+      ).some((schema) => Boolean(schema.properties?.whatsappId))
+    ).toBe(true);
+    expect(
+      Object.values(
+        specification.json().components.schemas as Record<
+          string,
+          { properties?: Record<string, unknown> }
+        >
+      ).some(
+        (schema) =>
+          Boolean(schema.properties?.sequence) && Boolean(schema.properties?.type)
+      )
+    ).toBe(true);
+    expect(specification.json().paths["/v1/events"]).toBeDefined();
+    await app.close();
+  });
+
+  it("requires and replays send idempotency results", async () => {
+    const deps = dependencies();
+    const app = await buildServer(deps);
+    const headers = {
+      authorization: `Bearer ${await accessToken()}`,
+      "content-type": "application/json"
+    };
+    const missing = await app.inject({
+      method: "POST",
+      url: "/v1/messages/text",
+      headers,
+      payload: { recipient: "15551234567", text: "hello" }
+    });
+    expect(missing.statusCode).toBe(400);
+
+    const sent = await app.inject({
+      method: "POST",
+      url: "/v1/messages/text",
+      headers: { ...headers, "idempotency-key": "request-123" },
+      payload: { recipient: "15551234567", text: "hello" }
+    });
+    expect(sent.statusCode).toBe(201);
+    expect(sent.json()).toMatchObject({
+      id: "00000000-0000-4000-8000-000000000010",
+      direction: "outgoing"
+    });
+    expect(deps.whatsapp.sendText).toHaveBeenCalledOnce();
+    await app.close();
+  });
+});
+
+describe("WebSocket events", () => {
+  it("authenticates the upgrade and streams live events", async () => {
+    const deps = dependencies();
+    const app = await buildServer(deps);
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const token = await accessToken();
+    const socket = new WebSocket(
+      `${address.replace(/^http/, "ws")}/v1/events/ws?after_sequence=0`,
+      { headers: { authorization: `Bearer ${token}` } }
+    );
+    await once(socket, "open");
+    const event: ApiEvent = {
+      sequence: 1,
+      id: "event-1",
+      type: "message.created",
+      occurredAt: new Date().toISOString(),
+      data: { id: "message-1" } as never
+    };
+    const messagePromise = once(socket, "message");
+    deps.eventHub.publish(event);
+    const [bytes] = await messagePromise;
+    expect(JSON.parse(bytes.toString())).toMatchObject({
+      sequence: 1,
+      id: "event-1"
+    });
+    socket.close();
+    await once(socket, "close");
+    await app.close();
+  });
+});
