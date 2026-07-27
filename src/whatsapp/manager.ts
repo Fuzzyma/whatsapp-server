@@ -201,7 +201,7 @@ export class WhatsAppManager implements WhatsAppService {
     const socket = makeWASocket({
       auth: { creds: auth.state.creds, keys },
       logger: this.logger,
-      browser: Browsers.macOS("Desktop"),
+      browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: true,
       markOnlineOnConnect: false,
       shouldSyncHistoryMessage: () => true,

@@ -76,7 +76,7 @@ const paired = new Promise<void>((resolve, reject) => {
         keys: makeCacheableSignalKeyStore(auth.state.keys, logger)
       },
       logger,
-      browser: Browsers.macOS("Desktop"),
+      browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: true,
       markOnlineOnConnect: false,
       getMessage: async () => undefined
