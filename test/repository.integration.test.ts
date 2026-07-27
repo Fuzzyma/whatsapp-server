@@ -12,6 +12,10 @@ describeDatabase("PostgreSQL repository", () => {
   let pool: pg.Pool;
   let repository: Repository;
   const chatId = `integration-${randomUUID()}@s.whatsapp.net`;
+  const recipientToken = randomUUID();
+  const recipientName = `Resolver ${recipientToken}`;
+  const recipientJid = `recipient-${recipientToken}@s.whatsapp.net`;
+  const recipientLid = `recipient-${recipientToken}@lid`;
 
   beforeAll(async () => {
     pool = createPool(databaseUrl!);
@@ -24,6 +28,9 @@ describeDatabase("PostgreSQL repository", () => {
       chatId
     ]);
     await pool.query("DELETE FROM messages WHERE chat_jid=$1", [chatId]);
+    await pool.query("DELETE FROM chats WHERE jid=$1", [recipientLid]);
+    await pool.query("DELETE FROM contacts WHERE jid=$1", [recipientJid]);
+    await pool.query("DELETE FROM jid_mappings WHERE lid=$1", [recipientLid]);
     await pool.end();
   });
 
@@ -95,6 +102,39 @@ describeDatabase("PostgreSQL repository", () => {
     const hidden = await repository.listMessages({ chatId, limit: 10 });
     expect(hidden.items.map((item) => item.whatsappId)).not.toContain(
       "integration-1"
+    );
+  });
+
+  it("resolves contacts without chats and joins LID chats to phone contacts", async () => {
+    await repository.upsertContact({
+      id: recipientJid,
+      name: recipientName,
+      notify: "Initial notify name",
+      phoneNumber: recipientJid,
+      lid: recipientLid
+    });
+    await repository.upsertContact({
+      id: recipientJid,
+      notify: "Updated notify name"
+    });
+
+    const recipients = await repository.searchRecipients(recipientName, 20);
+    expect(recipients.items).toContainEqual(
+      expect.objectContaining({
+        id: recipientJid,
+        displayName: recipientName,
+        lid: recipientLid,
+        isGroup: false
+      })
+    );
+
+    await repository.upsertChat({ id: recipientLid });
+    const chats = await repository.listChats(2_000);
+    expect(chats.items).toContainEqual(
+      expect.objectContaining({
+        id: recipientLid,
+        contactName: recipientName
+      })
     );
   });
 });

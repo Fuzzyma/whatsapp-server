@@ -105,6 +105,7 @@ export function normalizeRecipient(recipient: string): string {
   if (/^\d{6,15}$/.test(value)) return `${value}@s.whatsapp.net`;
   if (
     /^\d{6,15}@s\.whatsapp\.net$/.test(value) ||
+    /^\d+@lid$/.test(value) ||
     /^\d+-\d+@g\.us$/.test(value) ||
     /^status@broadcast$/.test(value)
   ) {

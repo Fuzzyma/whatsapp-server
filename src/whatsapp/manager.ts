@@ -6,6 +6,9 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
   type AnyMessageContent,
+  type Chat,
+  type Contact,
+  type LIDMapping,
   type WASocket,
   type WAMessage
 } from "baileys";
@@ -277,11 +280,49 @@ export class WhatsAppManager implements WhatsAppService {
       );
     });
 
+    socket.ev.on("chats.update", (chats) => {
+      void Promise.all(
+        chats.map((chat) => this.repository.upsertChat(chat))
+      ).catch((error) =>
+        this.logger.error({ err: error }, "failed to update chats")
+      );
+    });
+
     socket.ev.on("contacts.upsert", (contacts) => {
       void Promise.all(
         contacts.map((contact) => this.repository.upsertContact(contact))
       ).catch((error) =>
         this.logger.error({ err: error }, "failed to store contacts")
+      );
+    });
+
+    socket.ev.on("contacts.update", (contacts) => {
+      void Promise.all(
+        contacts.map((contact) => this.repository.upsertContact(contact))
+      ).catch((error) =>
+        this.logger.error({ err: error }, "failed to update contacts")
+      );
+    });
+
+    socket.ev.on("lid-mapping.update", (mapping) => {
+      void this.repository.upsertLidMapping(mapping).catch((error) =>
+        this.logger.error({ err: error }, "failed to store LID mapping")
+      );
+    });
+
+    socket.ev.on("groups.upsert", (groups) => {
+      void Promise.all(
+        groups.map((group) => this.repository.upsertChat(group))
+      ).catch((error) =>
+        this.logger.error({ err: error }, "failed to store groups")
+      );
+    });
+
+    socket.ev.on("groups.update", (groups) => {
+      void Promise.all(
+        groups.map((group) => this.repository.upsertChat(group))
+      ).catch((error) =>
+        this.logger.error({ err: error }, "failed to update groups")
       );
     });
 
@@ -342,14 +383,18 @@ export class WhatsAppManager implements WhatsAppService {
   }
 
   private async ingestHistory(history: {
-    chats: Array<object & { id?: string | null }>;
-    contacts: Array<object & { id?: string | null }>;
+    chats: Chat[];
+    contacts: Contact[];
     messages: WAMessage[];
+    lidPnMappings?: LIDMapping[];
     progress?: number | null | undefined;
     isLatest?: boolean | undefined;
   }): Promise<void> {
     for (const chat of history.chats) await this.repository.upsertChat(chat);
     for (const contact of history.contacts) await this.repository.upsertContact(contact);
+    for (const mapping of history.lidPnMappings ?? []) {
+      await this.repository.upsertLidMapping(mapping);
+    }
     await this.ingestMessages(history.messages, false);
     if (history.isLatest || history.progress === 100) {
       this.status.syncComplete = true;

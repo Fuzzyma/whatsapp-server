@@ -115,6 +115,31 @@ const chatSchema = {
   }
 } as const;
 
+const recipientSchema = {
+  $id: "ApiRecipient",
+  type: "object",
+  required: [
+    "id",
+    "displayName",
+    "notifyName",
+    "username",
+    "verifiedName",
+    "phoneNumber",
+    "lid",
+    "isGroup"
+  ],
+  properties: {
+    id: { type: "string" },
+    displayName: { type: ["string", "null"] },
+    notifyName: { type: ["string", "null"] },
+    username: { type: ["string", "null"] },
+    verifiedName: { type: ["string", "null"] },
+    phoneNumber: { type: ["string", "null"] },
+    lid: { type: ["string", "null"] },
+    isGroup: { type: "boolean" }
+  }
+} as const;
+
 const eventSchema = {
   $id: "ApiEvent",
   type: "object",
@@ -312,6 +337,7 @@ export async function buildServer(deps: Dependencies) {
     }
   });
   app.addSchema(chatSchema);
+  app.addSchema(recipientSchema);
   app.addSchema(messageSchema);
   app.addSchema(eventSchema);
   await app.register(swagger, {
@@ -470,6 +496,48 @@ export async function buildServer(deps: Dependencies) {
       return deps.repository.listChats(
         parseLimit(query.limit, 50, 100),
         query.cursor
+      );
+    }
+  );
+
+  app.get(
+    "/v1/recipients",
+    {
+      schema: {
+        description:
+          "Search contacts and groups by saved, notify, username, or verified name",
+        querystring: {
+          type: "object",
+          required: ["q"],
+          properties: {
+            q: { type: "string", minLength: 1, maxLength: 128 },
+            limit: { type: "integer", minimum: 1, maximum: 100, default: 20 }
+          }
+        },
+        response: {
+          200: {
+            type: "object",
+            required: ["items"],
+            properties: {
+              items: { type: "array", items: { $ref: "ApiRecipient#" } }
+            }
+          }
+        }
+      }
+    },
+    async (request) => {
+      const query = request.query as { q: string; limit?: string };
+      const recipientQuery = query.q.trim();
+      if (!recipientQuery) {
+        throw new AppError(
+          400,
+          "INVALID_RECIPIENT_QUERY",
+          "q must contain at least one non-whitespace character"
+        );
+      }
+      return deps.repository.searchRecipients(
+        recipientQuery,
+        parseLimit(query.limit, 20, 100)
       );
     }
   );

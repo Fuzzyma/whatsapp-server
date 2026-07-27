@@ -87,6 +87,7 @@ All `/v1` endpoints, including `/v1/docs`, require the bearer token.
 - `GET /health/live`, `GET /health/ready`
 - `GET /v1/status`
 - `GET /v1/chats?limit=50&cursor=...`
+- `GET /v1/recipients?q=contact-name&limit=20`
 - `GET /v1/messages?chat_id=...&limit=50&cursor=...`
 - `GET /v1/messages/search?q=terms&sort=relevance`
 - `GET /v1/messages/:id`

@@ -147,7 +147,9 @@ export class Repository {
     }
   }
 
-  async upsertChat(chat: object & { id?: string | null }): Promise<void> {
+  async upsertChat<T extends object & { id?: string | null }>(
+    chat: T
+  ): Promise<void> {
     if (!chat.id) return;
     const data = chat as Record<string, unknown>;
     const displayName =
@@ -163,7 +165,7 @@ export class Repository {
          is_group = EXCLUDED.is_group,
          unread_count = EXCLUDED.unread_count,
          conversation_timestamp = COALESCE(EXCLUDED.conversation_timestamp, chats.conversation_timestamp),
-         raw = EXCLUDED.raw,
+         raw = chats.raw || EXCLUDED.raw,
          updated_at = now()`,
       [
         chat.id,
@@ -178,27 +180,56 @@ export class Repository {
     );
   }
 
-  async upsertContact(
-    contact: object & { id?: string | null }
+  async upsertContact<T extends object & { id?: string | null }>(
+    contact: T
   ): Promise<void> {
     if (!contact.id) return;
     const data = contact as Record<string, unknown>;
+    const phoneNumber =
+      typeof data.phoneNumber === "string" ? data.phoneNumber : null;
+    const lid = typeof data.lid === "string" ? data.lid : null;
     await this.pool.query(
-      `INSERT INTO contacts (jid, display_name, notify_name, phone_number, raw)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO contacts (
+         jid, display_name, notify_name, phone_number, username, verified_name,
+         lid, raw
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (jid) DO UPDATE SET
          display_name = COALESCE(EXCLUDED.display_name, contacts.display_name),
          notify_name = COALESCE(EXCLUDED.notify_name, contacts.notify_name),
          phone_number = COALESCE(EXCLUDED.phone_number, contacts.phone_number),
-         raw = EXCLUDED.raw,
+         username = COALESCE(EXCLUDED.username, contacts.username),
+         verified_name = COALESCE(EXCLUDED.verified_name, contacts.verified_name),
+         lid = COALESCE(EXCLUDED.lid, contacts.lid),
+         raw = contacts.raw || EXCLUDED.raw,
          updated_at = now()`,
       [
         contact.id,
         typeof data.name === "string" ? data.name : null,
         typeof data.notify === "string" ? data.notify : null,
-        typeof data.phoneNumber === "string" ? data.phoneNumber : null,
+        phoneNumber,
+        typeof data.username === "string" ? data.username : null,
+        typeof data.verifiedName === "string" ? data.verifiedName : null,
+        lid,
         contact
       ]
+    );
+    if (lid && phoneNumber) {
+      await this.upsertLidMapping({ lid, pn: phoneNumber });
+    }
+  }
+
+  async upsertLidMapping(mapping: {
+    lid: string;
+    pn: string;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO jid_mappings (lid, phone_number)
+       VALUES ($1, $2)
+       ON CONFLICT (lid) DO UPDATE SET
+         phone_number = EXCLUDED.phone_number,
+         updated_at = now()`,
+      [mapping.lid, mapping.pn]
     );
   }
 
@@ -525,9 +556,30 @@ export class Repository {
       `SELECT c.jid AS id, c.display_name AS "displayName", c.is_group AS "isGroup",
               c.unread_count AS "unreadCount",
               c.conversation_timestamp AS "conversationTimestamp",
-              coalesce(ct.notify_name, ct.display_name) AS "contactName"
+              coalesce(
+                ct.display_name,
+                ct.notify_name,
+                ct.username,
+                ct.verified_name
+              ) AS "contactName"
        FROM chats c
-       LEFT JOIN contacts ct ON ct.jid = c.jid
+       LEFT JOIN LATERAL (
+         SELECT candidate.*
+         FROM contacts candidate
+         LEFT JOIN jid_mappings mapping
+           ON mapping.lid = c.jid OR mapping.phone_number = c.jid
+         WHERE candidate.jid = c.jid
+            OR candidate.phone_number = c.jid
+            OR candidate.lid = c.jid
+            OR candidate.jid = mapping.lid
+            OR candidate.jid = mapping.phone_number
+            OR candidate.phone_number = mapping.phone_number
+            OR candidate.lid = mapping.lid
+         ORDER BY
+           CASE WHEN candidate.jid = c.jid THEN 0 ELSE 1 END,
+           candidate.updated_at DESC
+         LIMIT 1
+       ) ct ON true
        ORDER BY c.conversation_timestamp DESC NULLS LAST, c.jid
        LIMIT $1 OFFSET $2`,
       [limit + 1, offset]
@@ -539,6 +591,93 @@ export class Repository {
         ? Buffer.from(String(offset + limit), "utf8").toString("base64url")
         : null
     };
+  }
+
+  async searchRecipients(query: string, limit: number): Promise<{
+    items: unknown[];
+  }> {
+    const result = await this.pool.query(
+      `WITH contact_candidates AS (
+         SELECT
+           coalesce(
+             nullif(ct.phone_number, ''),
+             nullif(mapping.phone_number, ''),
+             ct.jid
+           ) AS id,
+           coalesce(
+             ct.display_name,
+             ct.notify_name,
+             ct.username,
+             ct.verified_name
+           ) AS "displayName",
+           ct.notify_name AS "notifyName",
+           ct.username,
+           ct.verified_name AS "verifiedName",
+           coalesce(ct.phone_number, mapping.phone_number) AS "phoneNumber",
+           coalesce(ct.lid, mapping.lid) AS lid,
+           false AS "isGroup",
+           CASE
+             WHEN lower(coalesce(ct.display_name, '')) = lower($1) THEN 0
+             WHEN lower(coalesce(ct.notify_name, '')) = lower($1) THEN 1
+             WHEN lower(coalesce(ct.username, '')) = lower($1) THEN 2
+             WHEN lower(coalesce(ct.verified_name, '')) = lower($1) THEN 3
+             ELSE 10
+           END AS match_rank,
+           ct.updated_at
+         FROM contacts ct
+         LEFT JOIN jid_mappings mapping
+           ON mapping.lid = ct.jid
+           OR mapping.phone_number = ct.jid
+           OR mapping.lid = ct.lid
+           OR mapping.phone_number = ct.phone_number
+         WHERE position(
+           lower($1) IN lower(
+             coalesce(ct.display_name, '') || ' ' ||
+             coalesce(ct.notify_name, '') || ' ' ||
+             coalesce(ct.username, '') || ' ' ||
+             coalesce(ct.verified_name, '')
+           )
+         ) > 0
+       ),
+       group_candidates AS (
+         SELECT
+           c.jid AS id,
+           c.display_name AS "displayName",
+           NULL::text AS "notifyName",
+           NULL::text AS username,
+           NULL::text AS "verifiedName",
+           NULL::text AS "phoneNumber",
+           NULL::text AS lid,
+           true AS "isGroup",
+           CASE WHEN lower(coalesce(c.display_name, '')) = lower($1)
+             THEN 0 ELSE 10
+           END AS match_rank,
+           c.updated_at
+         FROM chats c
+         WHERE c.is_group
+           AND position(lower($1) IN lower(coalesce(c.display_name, ''))) > 0
+       ),
+       candidates AS (
+         SELECT * FROM contact_candidates
+         UNION ALL
+         SELECT * FROM group_candidates
+       ),
+       deduplicated AS (
+         SELECT DISTINCT ON (id)
+           id, "displayName", "notifyName", username, "verifiedName",
+           "phoneNumber", lid, "isGroup", match_rank, updated_at
+         FROM candidates
+         ORDER BY id, match_rank, updated_at DESC
+       )
+       SELECT
+         id, "displayName", "notifyName", username, "verifiedName",
+         "phoneNumber", lid, "isGroup"
+       FROM deduplicated
+       ORDER BY match_rank, lower("displayName") NULLS LAST, id
+       LIMIT $2`,
+      [query, limit]
+    );
+    return { items: result.rows };
   }
 
   async listEvents(afterSequence: number, limit = 500): Promise<ApiEvent[]> {

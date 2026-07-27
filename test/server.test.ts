@@ -42,6 +42,7 @@ function dependencies() {
   const repository = {
     ping: vi.fn().mockResolvedValue(true),
     listChats: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+    searchRecipients: vi.fn().mockResolvedValue({ items: [] }),
     listMessages: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
     searchMessages: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
     getMessage: vi.fn().mockResolvedValue(null),
@@ -178,6 +179,50 @@ describe("HTTP authentication", () => {
       ],
       nextCursor: null
     });
+    await app.close();
+  });
+
+  it("searches recipients by contact or group name", async () => {
+    const deps = dependencies();
+    vi.mocked(deps.repository.searchRecipients).mockResolvedValue({
+      items: [
+        {
+          id: "15551234567@s.whatsapp.net",
+          displayName: "Example",
+          notifyName: "Example",
+          username: null,
+          verifiedName: null,
+          phoneNumber: "15551234567@s.whatsapp.net",
+          lid: "123456789@lid",
+          isGroup: false
+        }
+      ]
+    });
+    const app = await buildServer(deps);
+    const response = await app.inject({
+      url: "/v1/recipients?q=example",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().items[0]).toMatchObject({
+      id: "15551234567@s.whatsapp.net",
+      displayName: "Example",
+      isGroup: false
+    });
+    expect(deps.repository.searchRecipients).toHaveBeenCalledWith("example", 20);
+    await app.close();
+  });
+
+  it("rejects an empty recipient search after trimming", async () => {
+    const deps = dependencies();
+    const app = await buildServer(deps);
+    const response = await app.inject({
+      url: "/v1/recipients?q=%20%20",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.code).toBe("INVALID_RECIPIENT_QUERY");
+    expect(deps.repository.searchRecipients).not.toHaveBeenCalled();
     await app.close();
   });
 
