@@ -47,6 +47,7 @@ function disconnectStatusCode(error: unknown): number | undefined {
 
 export class WhatsAppManager implements WhatsAppService {
   private socket: WASocket | null = null;
+  private readonly baileysLogger: pino.Logger;
   private lockClient: pg.PoolClient | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
@@ -65,7 +66,15 @@ export class WhatsAppManager implements WhatsAppService {
     private readonly repository: Repository,
     private readonly eventHub: EventHub,
     private readonly logger: pino.Logger
-  ) {}
+  ) {
+    // Baileys logs raw protocol nodes and history descriptors at info level.
+    // Keep those out of application logs; this manager emits sanitized state
+    // and failure logs around the integration instead.
+    this.baileysLogger = logger.child(
+      { component: "baileys" },
+      { level: "silent" }
+    );
+  }
 
   getStatus(): WhatsAppStatus {
     return { ...this.status };
@@ -163,7 +172,7 @@ export class WhatsAppManager implements WhatsAppService {
         "stream",
         {},
         {
-          logger: this.logger,
+          logger: this.baileysLogger,
           reuploadRequest: socket.updateMediaMessage
         }
       );
@@ -197,10 +206,13 @@ export class WhatsAppManager implements WhatsAppService {
 
     this.status.state = "connecting";
     this.status.lastError = null;
-    const keys = makeCacheableSignalKeyStore(auth.state.keys, this.logger);
+    const keys = makeCacheableSignalKeyStore(
+      auth.state.keys,
+      this.baileysLogger
+    );
     const socket = makeWASocket({
       auth: { creds: auth.state.creds, keys },
-      logger: this.logger,
+      logger: this.baileysLogger,
       browser: Browsers.ubuntu("Chrome"),
       syncFullHistory: true,
       markOnlineOnConnect: false,

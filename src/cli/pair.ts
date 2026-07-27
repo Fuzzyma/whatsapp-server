@@ -4,6 +4,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   type WASocket
 } from "baileys";
+import { setTimeout as delay } from "node:timers/promises";
 import pino from "pino";
 import QRCode from "qrcode";
 import qrcode from "qrcode-terminal";
@@ -69,8 +70,14 @@ let socket: WASocket | null = null;
 let pairingCodeRequested = false;
 let qrPrinted = "";
 let finished = false;
+let pendingCredsSave = Promise.resolve();
 
 const paired = new Promise<void>((resolve, reject) => {
+  const queueCredsSave = () => {
+    pendingCredsSave = pendingCredsSave.then(() => auth.saveCreds());
+    void pendingCredsSave.catch(reject);
+  };
+
   const openSocket = () => {
     socket = makeWASocket({
       auth: {
@@ -85,7 +92,7 @@ const paired = new Promise<void>((resolve, reject) => {
     });
     const current = socket;
     current.ev.on("creds.update", () => {
-      void auth.saveCreds().catch(reject);
+      queueCredsSave();
     });
     current.ev.on("connection.update", (update) => {
       if (update.qr && !phone && update.qr !== qrPrinted) {
@@ -152,6 +159,15 @@ timeout.unref();
 
 try {
   await paired;
+  // Baileys' QR pairing path can open successfully without setting this flag.
+  // An open connection is the authoritative proof that registration completed.
+  auth.state.creds.registered = true;
+  pendingCredsSave = pendingCredsSave.then(() => auth.saveCreds());
+  await pendingCredsSave;
+
+  // Let Baileys finish its immediate post-login Signal/LID key transactions
+  // before the command closes the database pool.
+  await delay(3_000);
   await auth.saveCreds();
   process.stdout.write("WhatsApp pairing completed successfully.\n");
 } finally {

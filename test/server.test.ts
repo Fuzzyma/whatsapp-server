@@ -144,6 +144,43 @@ describe("HTTP authentication", () => {
     await app.close();
   });
 
+  it("preserves chat fields in serialized responses", async () => {
+    const deps = dependencies();
+    vi.mocked(deps.repository.listChats).mockResolvedValue({
+      items: [
+        {
+          id: "15551234567@s.whatsapp.net",
+          displayName: "Example",
+          isGroup: false,
+          unreadCount: 2,
+          conversationTimestamp: "2026-01-01T00:00:00.000Z",
+          contactName: "Example Contact"
+        }
+      ],
+      nextCursor: null
+    });
+    const app = await buildServer(deps);
+    const response = await app.inject({
+      url: "/v1/chats?limit=1",
+      headers: { authorization: `Bearer ${await accessToken()}` }
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      items: [
+        {
+          id: "15551234567@s.whatsapp.net",
+          displayName: "Example",
+          isGroup: false,
+          unreadCount: 2,
+          conversationTimestamp: "2026-01-01T00:00:00.000Z",
+          contactName: "Example Contact"
+        }
+      ],
+      nextCursor: null
+    });
+    await app.close();
+  });
+
   it("requires and replays send idempotency results", async () => {
     const deps = dependencies();
     const app = await buildServer(deps);

@@ -91,6 +91,30 @@ const messageSchema = {
   }
 } as const;
 
+const chatSchema = {
+  $id: "ApiChat",
+  type: "object",
+  required: [
+    "id",
+    "displayName",
+    "isGroup",
+    "unreadCount",
+    "conversationTimestamp",
+    "contactName"
+  ],
+  properties: {
+    id: { type: "string" },
+    displayName: { type: ["string", "null"] },
+    isGroup: { type: "boolean" },
+    unreadCount: { type: "integer" },
+    conversationTimestamp: {
+      type: ["string", "null"],
+      format: "date-time"
+    },
+    contactName: { type: ["string", "null"] }
+  }
+} as const;
+
 const eventSchema = {
   $id: "ApiEvent",
   type: "object",
@@ -287,6 +311,7 @@ export async function buildServer(deps: Dependencies) {
       await authenticate(request, deps.config.apiSharedSecret);
     }
   });
+  app.addSchema(chatSchema);
   app.addSchema(messageSchema);
   app.addSchema(eventSchema);
   await app.register(swagger, {
@@ -433,7 +458,7 @@ export async function buildServer(deps: Dependencies) {
             type: "object",
             required: ["items", "nextCursor"],
             properties: {
-              items: { type: "array", items: { type: "object" } },
+              items: { type: "array", items: { $ref: "ApiChat#" } },
               nextCursor: { type: ["string", "null"] }
             }
           }
