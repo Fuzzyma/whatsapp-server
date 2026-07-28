@@ -14,8 +14,15 @@ describeDatabase("PostgreSQL repository", () => {
   const chatId = `integration-${randomUUID()}@s.whatsapp.net`;
   const recipientToken = randomUUID();
   const recipientName = `Resolver ${recipientToken}`;
-  const recipientJid = `recipient-${recipientToken}@s.whatsapp.net`;
-  const recipientLid = `recipient-${recipientToken}@lid`;
+  const recipientNumber = BigInt(
+    `0x${recipientToken.replaceAll("-", "")}`
+  )
+    .toString()
+    .slice(0, 15);
+  const recipientJid = `${recipientNumber}@s.whatsapp.net`;
+  const recipientLid = `${recipientNumber}@lid`;
+  const groupJid = `${recipientNumber}-${Date.now()}@g.us`;
+  const groupName = `Resolver Group ${recipientToken}`;
 
   beforeAll(async () => {
     pool = createPool(databaseUrl!);
@@ -29,6 +36,7 @@ describeDatabase("PostgreSQL repository", () => {
     ]);
     await pool.query("DELETE FROM messages WHERE chat_jid=$1", [chatId]);
     await pool.query("DELETE FROM chats WHERE jid=$1", [recipientLid]);
+    await pool.query("DELETE FROM chats WHERE jid=$1", [groupJid]);
     await pool.query("DELETE FROM contacts WHERE jid=$1", [recipientJid]);
     await pool.query("DELETE FROM jid_mappings WHERE lid=$1", [recipientLid]);
     await pool.end();
@@ -103,6 +111,15 @@ describeDatabase("PostgreSQL repository", () => {
     expect(hidden.items.map((item) => item.whatsappId)).not.toContain(
       "integration-1"
     );
+
+    await pool.query(
+      "UPDATE event_outbox SET created_at=now() - interval '8 days' WHERE event_id=$1",
+      [first.event!.id]
+    );
+    await repository.cleanup(0, 7, 0);
+    expect(
+      await repository.getEventReplayState(first.event!.sequence - 1)
+    ).toMatchObject({ replayTruncated: true });
   });
 
   it("resolves contacts without chats and joins LID chats to phone contacts", async () => {
@@ -128,13 +145,36 @@ describeDatabase("PostgreSQL repository", () => {
       })
     );
 
-    await repository.upsertChat({ id: recipientLid });
+    await repository.upsertChat({ id: recipientLid, unreadCount: 7 });
+    await repository.upsertChat({ id: recipientLid, name: "Chat label" });
     const chats = await repository.listChats(2_000);
     expect(chats.items).toContainEqual(
       expect.objectContaining({
         id: recipientLid,
-        contactName: recipientName
+        contactName: recipientName,
+        unreadCount: 7
       })
     );
+
+    await repository.upsertChat({ id: groupJid, subject: groupName });
+    expect((await repository.searchRecipients(groupName, 20)).items).toContainEqual(
+      expect.objectContaining({ id: groupJid, isGroup: true })
+    );
+    await repository.deactivateChats([groupJid]);
+    expect((await repository.listChats(2_000)).items).not.toContainEqual(
+      expect.objectContaining({ id: groupJid })
+    );
+    expect((await repository.searchRecipients(groupName, 20)).items).toContainEqual(
+      expect.objectContaining({ id: groupJid, isGroup: true })
+    );
+    await repository.setChatsSendable([groupJid], false);
+    expect(
+      (await repository.searchRecipients(groupName, 20)).items
+    ).not.toContainEqual(expect.objectContaining({ id: groupJid }));
+
+    await repository.upsertContact({ id: recipientJid, name: null });
+    expect(
+      (await repository.searchRecipients(recipientName, 20)).items
+    ).not.toContainEqual(expect.objectContaining({ id: recipientJid }));
   });
 });

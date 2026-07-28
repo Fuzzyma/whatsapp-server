@@ -86,6 +86,7 @@ All `/v1` endpoints, including `/v1/docs`, require the bearer token.
 
 - `GET /health/live`, `GET /health/ready`
 - `GET /v1/status`
+- `GET /v1/idempotency/:key`
 - `GET /v1/chats?limit=50&cursor=...`
 - `GET /v1/recipients?q=contact-name&limit=20`
 - `GET /v1/messages?chat_id=...&limit=50&cursor=...`
@@ -106,6 +107,13 @@ Text sends require JSON and an `Idempotency-Key` header:
 }
 ```
 
+Completed and uncertain send outcomes are retained by idempotency key. Safe
+pre-send failures release the key so the same request can be retried. If the
+API returns `SEND_OUTCOME_UNKNOWN`, inspect `GET /v1/idempotency/:key` and do
+not send again with a new key. `IDEMPOTENCY_RETENTION_DAYS=0` retains outcomes
+indefinitely; set a positive value only if the resulting duplicate-send risk
+after expiration is acceptable.
+
 Media sends use `multipart/form-data` with `recipient`, optional `caption`, and
 one file. Images, videos, audio, and documents are supported. The default
 upload limit is 25 MiB.
@@ -115,7 +123,9 @@ Authorization header. Send the last processed event sequence on reconnect;
 the service replays retained events before switching to live delivery.
 Delivery is at least once, so clients must deduplicate by event `id` or
 `sequence`. Event recovery is limited to `EVENT_RETENTION_DAYS` (seven by
-default).
+default). The WebSocket sends a `stream.status` control frame before events,
+and finite event responses include `replayTruncated`; clients must surface a
+true value because the requested history is no longer complete.
 
 ## Client CLI
 
@@ -152,6 +162,9 @@ complete command reference.
 - Initial history is limited to what WhatsApp sends to the linked device.
 - Only one API or pairing process can own the session; a PostgreSQL advisory
   lock enforces this.
+- Chat deletions hide stored chats, while removal of the linked account from a
+  group marks that group as unsendable. Recipient IDs are restricted to
+  supported direct, LID, and group send targets.
 - Back up PostgreSQL and use volume encryption appropriate for your host.
 
 ## Development

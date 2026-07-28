@@ -54,7 +54,11 @@ process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
 const cleanup = () =>
   repository
-    .cleanup(config.messageRetentionDays, config.eventRetentionDays)
+    .cleanup(
+      config.messageRetentionDays,
+      config.eventRetentionDays,
+      config.idempotencyRetentionDays
+    )
     .catch((error) => logger.error({ err: error }, "retention cleanup failed"));
 const cleanupTimer = setInterval(cleanup, 24 * 60 * 60 * 1000);
 cleanupTimer.unref();

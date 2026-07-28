@@ -13,7 +13,7 @@ import WebSocket from "ws";
 import { extractBearerToken, verifyAccessToken } from "./auth/jwt.js";
 import type { AppConfig } from "./config.js";
 import { Repository } from "./db/repository.js";
-import type { ApiEvent } from "./domain/types.js";
+import type { ApiEvent, ApiEventStreamStatus } from "./domain/types.js";
 import { EventHub } from "./events/hub.js";
 import { AppError } from "./lib/errors.js";
 import { sha256 } from "./lib/crypto.js";
@@ -168,6 +168,25 @@ const eventSchema = {
   }
 } as const;
 
+const eventStreamStatusSchema = {
+  $id: "ApiEventStreamStatus",
+  type: "object",
+  required: [
+    "kind",
+    "requestedAfterSequence",
+    "earliestSequence",
+    "latestSequence",
+    "replayTruncated"
+  ],
+  properties: {
+    kind: { type: "string", const: "stream.status" },
+    requestedAfterSequence: { type: "integer", minimum: 0 },
+    earliestSequence: { type: ["integer", "null"], minimum: 1 },
+    latestSequence: { type: "integer", minimum: 0 },
+    replayTruncated: { type: "boolean" }
+  }
+} as const;
+
 function errorBody(
   requestId: string,
   code: string,
@@ -268,11 +287,22 @@ async function idempotent<T>(
       );
     }
     if (existing.state === "pending") {
-      throw new AppError(
-        409,
-        "REQUEST_IN_PROGRESS",
-        "A request with this Idempotency-Key is still in progress"
+      const age = Date.now() - new Date(existing.updatedAt).getTime();
+      if (age < 2 * 60 * 1000) {
+        throw new AppError(
+          409,
+          "REQUEST_IN_PROGRESS",
+          "A request with this Idempotency-Key is still in progress"
+        );
+      }
+      const body = errorBody(
+        request.id,
+        "SEND_OUTCOME_UNKNOWN",
+        "The previous send was interrupted and may have reached WhatsApp"
       );
+      await repository.completeIdempotency(header, 409, body, "unknown");
+      reply.code(409).send(body);
+      return;
     }
     reply.code(existing.statusCode ?? 200).send(existing.response);
     return;
@@ -290,10 +320,26 @@ async function idempotent<T>(
     await repository.completeIdempotency(header, 201, result, "completed");
     reply.code(201).send(result);
   } catch (error) {
-    const appError =
-      error instanceof AppError
-        ? error
-        : new AppError(502, "WHATSAPP_SEND_FAILED", "WhatsApp send failed");
+    if (
+      error instanceof AppError &&
+      (error.statusCode < 500 || error.code === "WHATSAPP_UNAVAILABLE")
+    ) {
+      await repository.deleteIdempotency(header);
+      throw new AppError(error.statusCode, error.code, error.message, {
+        idempotencyKeyState: "released",
+        ...(error.details &&
+        typeof error.details === "object" &&
+        !Array.isArray(error.details)
+          ? error.details
+          : {})
+      });
+    }
+    const appError = new AppError(
+      502,
+      "SEND_OUTCOME_UNKNOWN",
+      "The send outcome is unknown; inspect this Idempotency-Key before retrying",
+      error instanceof AppError ? { cause: error.code } : undefined
+    );
     const body = errorBody(
       request.id,
       appError.code,
@@ -304,7 +350,7 @@ async function idempotent<T>(
       header,
       appError.statusCode,
       body,
-      "failed"
+      "unknown"
     );
     reply.code(appError.statusCode).send(body);
   }
@@ -340,6 +386,7 @@ export async function buildServer(deps: Dependencies) {
   app.addSchema(recipientSchema);
   app.addSchema(messageSchema);
   app.addSchema(eventSchema);
+  app.addSchema(eventStreamStatusSchema);
   await app.register(swagger, {
     openapi: {
       info: {
@@ -466,6 +513,59 @@ export async function buildServer(deps: Dependencies) {
       }
     },
     async () => deps.whatsapp.getStatus()
+  );
+
+  app.get(
+    "/v1/idempotency/:key",
+    {
+      schema: {
+        params: {
+          type: "object",
+          required: ["key"],
+          properties: {
+            key: { type: "string", minLength: 8, maxLength: 128 }
+          }
+        },
+        response: {
+          200: {
+            type: "object",
+            required: ["key", "state", "statusCode", "response", "updatedAt"],
+            properties: {
+              key: { type: "string" },
+              state: {
+                type: "string",
+                enum: ["pending", "completed", "unknown"]
+              },
+              statusCode: { type: ["integer", "null"] },
+              response: {},
+              updatedAt: { type: "string", format: "date-time" }
+            }
+          },
+          404: errorSchema
+        }
+      }
+    },
+    async (request) => {
+      const { key } = request.params as { key: string };
+      const record = await deps.repository.getIdempotency(key);
+      if (!record) {
+        throw new AppError(
+          404,
+          "IDEMPOTENCY_KEY_NOT_FOUND",
+          "No retained send exists for this Idempotency-Key"
+        );
+      }
+      const stalePending =
+        record.state === "pending" &&
+        Date.now() - new Date(record.updatedAt).getTime() >= 2 * 60 * 1000;
+      return {
+        key,
+        state: stalePending ? "unknown" : record.state,
+        statusCode: record.statusCode,
+        response: record.response,
+        updatedAt: new Date(record.updatedAt).toISOString()
+      };
+    }
   );
 
   app.get(
@@ -761,10 +861,19 @@ export async function buildServer(deps: Dependencies) {
       response: {
         200: {
           type: "object",
-          required: ["items", "nextSequence"],
+          required: [
+            "items",
+            "nextSequence",
+            "earliestSequence",
+            "latestSequence",
+            "replayTruncated"
+          ],
           properties: {
             items: { type: "array", items: { $ref: "ApiEvent#" } },
-            nextSequence: { type: "integer", minimum: 0 }
+            nextSequence: { type: "integer", minimum: 0 },
+            earliestSequence: { type: ["integer", "null"], minimum: 1 },
+            latestSequence: { type: "integer", minimum: 0 },
+            replayTruncated: { type: "boolean" }
           }
         }
       }
@@ -774,13 +883,16 @@ export async function buildServer(deps: Dependencies) {
       after_sequence?: string;
       limit?: string;
     };
+    const afterSequence = parseAfterSequence(query.after_sequence);
     const events = await deps.repository.listEvents(
-      parseAfterSequence(query.after_sequence),
+      afterSequence,
       parseLimit(query.limit, 100, 500)
     );
+    const replay = await deps.repository.getEventReplayState(afterSequence);
     return {
       items: events,
-      nextSequence: events.at(-1)?.sequence ?? parseAfterSequence(query.after_sequence)
+      nextSequence: events.at(-1)?.sequence ?? afterSequence,
+      ...replay
     };
   });
 
@@ -808,18 +920,50 @@ export async function buildServer(deps: Dependencies) {
         socket.close(1008, "Invalid after_sequence");
         return;
       }
+      const requestedAfter = after;
 
       let alive = true;
       let replaying = true;
       const buffered: ApiEvent[] = [];
-      const send = (event: ApiEvent) => {
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event));
+      let liveQueue = Promise.resolve();
+      let queuedLive = 0;
+      const sendFrame = (value: ApiEvent | ApiEventStreamStatus) =>
+        new Promise<void>((resolve, reject) => {
+          if (socket.readyState !== WebSocket.OPEN) {
+            reject(new Error("WebSocket is not open"));
+            return;
+          }
+          socket.send(JSON.stringify(value), (error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      const enqueueLive = (event: ApiEvent) => {
+        if (queuedLive >= 1_000) {
+          socket.close(1013, "Event consumer is too slow");
+          return;
+        }
+        queuedLive += 1;
+        liveQueue = liveQueue
+          .then(() => sendFrame(event))
+          .catch((error) => {
+            request.log.warn({ err: error }, "WebSocket live send failed");
+            socket.close(1011, "Event delivery failed");
+          })
+          .finally(() => {
+            queuedLive -= 1;
+          });
       };
       const unsubscribe = deps.eventHub.subscribe((event) => {
         if (event.sequence <= after) return;
-        if (replaying) buffered.push(event);
-        else {
-          send(event);
+        if (replaying) {
+          if (buffered.length >= 1_000) {
+            socket.close(1013, "Event replay buffer exceeded");
+            return;
+          }
+          buffered.push(event);
+        } else {
+          enqueueLive(event);
           after = event.sequence;
         }
       });
@@ -842,22 +986,43 @@ export async function buildServer(deps: Dependencies) {
       });
 
       void (async () => {
+        const replay = await deps.repository.getEventReplayState(requestedAfter);
+        await sendFrame({
+          kind: "stream.status",
+          requestedAfterSequence: requestedAfter,
+          ...replay
+        });
         for (;;) {
           const events = await deps.repository.listEvents(after, 500);
           for (const event of events) {
-            send(event);
+            await sendFrame(event);
             after = event.sequence;
           }
           if (events.length < 500) break;
         }
-        replaying = false;
-        buffered
-          .filter((event) => event.sequence > after)
-          .sort((a, b) => a.sequence - b.sequence)
-          .forEach((event) => {
-            send(event);
-            after = event.sequence;
+        const finalReplay =
+          await deps.repository.getEventReplayState(requestedAfter);
+        if (finalReplay.replayTruncated && !replay.replayTruncated) {
+          await sendFrame({
+            kind: "stream.status",
+            requestedAfterSequence: requestedAfter,
+            ...finalReplay
           });
+        }
+        for (;;) {
+          const pending = buffered
+            .splice(0)
+            .filter((event) => event.sequence > after)
+            .sort((a, b) => a.sequence - b.sequence);
+          if (pending.length === 0) {
+            replaying = false;
+            break;
+          }
+          for (const event of pending) {
+            await sendFrame(event);
+            after = event.sequence;
+          }
+        }
       })().catch((error) => {
         request.log.error({ err: error }, "WebSocket replay failed");
         socket.close(1011, "Event replay failed");

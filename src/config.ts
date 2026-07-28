@@ -12,6 +12,7 @@ const configSchema = z.object({
     .default("info"),
   MESSAGE_RETENTION_DAYS: z.coerce.number().int().min(0).default(90),
   EVENT_RETENTION_DAYS: z.coerce.number().int().min(1).default(7),
+  IDEMPOTENCY_RETENTION_DAYS: z.coerce.number().int().min(0).default(0),
   MAX_MEDIA_BYTES: z.coerce.number().int().positive().default(25 * 1024 * 1024),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(60),
   RATE_LIMIT_WINDOW: z.string().default("1 minute")
@@ -27,6 +28,7 @@ export type AppConfig = {
   logLevel: string;
   messageRetentionDays: number;
   eventRetentionDays: number;
+  idempotencyRetentionDays: number;
   maxMediaBytes: number;
   rateLimitMax: number;
   rateLimitWindow: string;
@@ -56,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     logLevel: parsed.LOG_LEVEL,
     messageRetentionDays: parsed.MESSAGE_RETENTION_DAYS,
     eventRetentionDays: parsed.EVENT_RETENTION_DAYS,
+    idempotencyRetentionDays: parsed.IDEMPOTENCY_RETENTION_DAYS,
     maxMediaBytes: parsed.MAX_MEDIA_BYTES,
     rateLimitMax: parsed.RATE_LIMIT_MAX,
     rateLimitWindow: parsed.RATE_LIMIT_WINDOW

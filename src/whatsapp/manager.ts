@@ -1,5 +1,6 @@
 import type { Readable } from "node:stream";
 import makeWASocket, {
+  areJidsSameUser,
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
@@ -25,6 +26,7 @@ import type { ApiMessage } from "../domain/types.js";
 import { Repository } from "../db/repository.js";
 import { EventHub } from "../events/hub.js";
 import { AppError } from "../lib/errors.js";
+import { SerialTaskQueue } from "../lib/serial-queue.js";
 import { createPostgresAuthState } from "./auth-store.js";
 import type {
   SendMediaInput,
@@ -55,6 +57,9 @@ export class WhatsAppManager implements WhatsAppService {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private stopped = false;
+  private readonly credentialSaveQueue = new SerialTaskQueue();
+  private readonly eventQueue = new SerialTaskQueue();
+  private ownAddresses: string[] = [];
   private status: WhatsAppStatus = {
     state: "disconnected",
     paired: false,
@@ -106,6 +111,8 @@ export class WhatsAppManager implements WhatsAppService {
       this.socket.end(new Error("Server shutting down"));
       this.socket = null;
     }
+    await this.eventQueue.idle();
+    await this.credentialSaveQueue.idle();
     if (this.lockClient) {
       await this.lockClient
         .query("SELECT pg_advisory_unlock($1)", [SESSION_LOCK_ID])
@@ -200,6 +207,11 @@ export class WhatsAppManager implements WhatsAppService {
       this.pool,
       this.config.waAuthEncryptionKey
     );
+    this.ownAddresses = [
+      auth.state.creds.me?.id,
+      auth.state.creds.me?.lid,
+      auth.state.creds.me?.phoneNumber
+    ].filter((value): value is string => typeof value === "string");
     this.status.paired = auth.state.creds.registered;
     if (!auth.state.creds.registered) {
       this.status.state = "unpaired";
@@ -232,9 +244,16 @@ export class WhatsAppManager implements WhatsAppService {
 
   private bindSocket(socket: WASocket, saveCreds: () => Promise<void>): void {
     socket.ev.on("creds.update", () => {
-      void saveCreds().catch((error) =>
-        this.logger.error({ err: error }, "failed to persist WhatsApp credentials")
+      const me = socket.authState.creds.me;
+      this.ownAddresses = [me?.id, me?.lid, me?.phoneNumber].filter(
+        (value): value is string => typeof value === "string"
       );
+      void this.credentialSaveQueue.enqueue(saveCreds).catch((error) => {
+        this.logger.error(
+          { err: error },
+          "failed to persist WhatsApp credentials"
+        );
+      });
     });
 
     socket.ev.on("connection.update", (update) => {
@@ -262,8 +281,8 @@ export class WhatsAppManager implements WhatsAppService {
 
     socket.ev.on("messaging-history.set", (history) => {
       this.status.syncProgress = history.progress ?? this.status.syncProgress;
-      void this.ingestHistory(history).catch((error) =>
-        this.logger.error({ err: error }, "failed to ingest WhatsApp history")
+      this.enqueueEvent("failed to ingest WhatsApp history", () =>
+        this.ingestHistory(history)
       );
     });
 
@@ -275,65 +294,98 @@ export class WhatsAppManager implements WhatsAppService {
     });
 
     socket.ev.on("chats.upsert", (chats) => {
-      void Promise.all(chats.map((chat) => this.repository.upsertChat(chat))).catch(
-        (error) => this.logger.error({ err: error }, "failed to store chats")
-      );
+      this.enqueueEvent("failed to store chats", async () => {
+        for (const chat of chats) await this.repository.upsertChat(chat);
+      });
     });
 
     socket.ev.on("chats.update", (chats) => {
-      void Promise.all(
-        chats.map((chat) => this.repository.upsertChat(chat))
-      ).catch((error) =>
-        this.logger.error({ err: error }, "failed to update chats")
+      this.enqueueEvent("failed to update chats", async () => {
+        for (const chat of chats) await this.repository.upsertChat(chat);
+      });
+    });
+
+    socket.ev.on("chats.delete", (chatIds) => {
+      this.enqueueEvent("failed to deactivate chats", () =>
+        this.repository.deactivateChats(chatIds)
       );
     });
 
     socket.ev.on("contacts.upsert", (contacts) => {
-      void Promise.all(
-        contacts.map((contact) => this.repository.upsertContact(contact))
-      ).catch((error) =>
-        this.logger.error({ err: error }, "failed to store contacts")
-      );
+      this.enqueueEvent("failed to store contacts", async () => {
+        for (const contact of contacts) {
+          await this.repository.upsertContact(contact);
+        }
+      });
     });
 
     socket.ev.on("contacts.update", (contacts) => {
-      void Promise.all(
-        contacts.map((contact) => this.repository.upsertContact(contact))
-      ).catch((error) =>
-        this.logger.error({ err: error }, "failed to update contacts")
-      );
+      this.enqueueEvent("failed to update contacts", async () => {
+        for (const contact of contacts) {
+          await this.repository.upsertContact(contact);
+        }
+      });
     });
 
     socket.ev.on("lid-mapping.update", (mapping) => {
-      void this.repository.upsertLidMapping(mapping).catch((error) =>
-        this.logger.error({ err: error }, "failed to store LID mapping")
+      this.enqueueEvent("failed to store LID mapping", () =>
+        this.repository.upsertLidMapping(mapping)
       );
     });
 
     socket.ev.on("groups.upsert", (groups) => {
-      void Promise.all(
-        groups.map((group) => this.repository.upsertChat(group))
-      ).catch((error) =>
-        this.logger.error({ err: error }, "failed to store groups")
-      );
+      this.enqueueEvent("failed to store groups", async () => {
+        for (const group of groups) {
+          await this.repository.upsertChat(group, false);
+          if (group.participants.length > 0) {
+            await this.repository.setChatsSendable(
+              [group.id],
+              group.participants.some((participant) =>
+                this.isOwnContact(participant)
+              )
+            );
+          }
+        }
+      });
     });
 
     socket.ev.on("groups.update", (groups) => {
-      void Promise.all(
-        groups.map((group) => this.repository.upsertChat(group))
-      ).catch((error) =>
-        this.logger.error({ err: error }, "failed to update groups")
+      this.enqueueEvent("failed to update groups", async () => {
+        for (const group of groups) {
+          await this.repository.upsertChat(group, false);
+          if (group.id && group.participants && group.participants.length > 0) {
+            await this.repository.setChatsSendable(
+              [group.id],
+              group.participants.some((participant) =>
+                this.isOwnContact(participant)
+              )
+            );
+          }
+        }
+      });
+    });
+
+    socket.ev.on("group-participants.update", (update) => {
+      if (update.action !== "add" && update.action !== "remove") return;
+      if (!update.participants.some((participant) => this.isOwnContact(participant))) {
+        return;
+      }
+      this.enqueueEvent("failed to update group sendability", () =>
+        this.repository.setChatsSendable(
+          [update.id],
+          update.action === "add"
+        )
       );
     });
 
     socket.ev.on("messages.upsert", ({ messages, type }) => {
-      void this.ingestMessages(messages, type === "notify").catch((error) =>
-        this.logger.error({ err: error }, "failed to store message batch")
+      this.enqueueEvent("failed to store message batch", () =>
+        this.ingestMessages(messages, type === "notify")
       );
     });
 
     socket.ev.on("messages.update", (updates) => {
-      void (async () => {
+      this.enqueueEvent("failed to apply message updates", async () => {
         for (const item of updates) {
           if (!item.key.remoteJid || !item.key.id) continue;
           let editedMessage;
@@ -356,13 +408,11 @@ export class WhatsAppManager implements WhatsAppService {
           );
           if (event) this.eventHub.publish(event);
         }
-      })().catch((error) =>
-        this.logger.error({ err: error }, "failed to apply message updates")
-      );
+      });
     });
 
     socket.ev.on("messages.delete", (deletion) => {
-      void (async () => {
+      this.enqueueEvent("failed to apply message deletions", async () => {
         if ("all" in deletion) {
           const events = await this.repository.tombstoneChat(deletion.jid);
           for (const event of events) this.eventHub.publish(event);
@@ -376,10 +426,25 @@ export class WhatsAppManager implements WhatsAppService {
           );
           if (event) this.eventHub.publish(event);
         }
-      })().catch((error) =>
-        this.logger.error({ err: error }, "failed to apply message deletions")
-      );
+      });
     });
+  }
+
+  private enqueueEvent(message: string, operation: () => Promise<void>): void {
+    void this.eventQueue.enqueue(operation).catch((error) => {
+      this.logger.error({ err: error }, message);
+    });
+  }
+
+  private isOwnContact(contact: Partial<Contact>): boolean {
+    const addresses = [contact.id, contact.lid, contact.phoneNumber].filter(
+      (value): value is string => typeof value === "string"
+    );
+    return addresses.some((address) =>
+      this.ownAddresses.some((ownAddress) =>
+        areJidsSameUser(address, ownAddress)
+      )
+    );
   }
 
   private async ingestHistory(history: {

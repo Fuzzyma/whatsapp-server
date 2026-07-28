@@ -148,23 +148,35 @@ export class Repository {
   }
 
   async upsertChat<T extends object & { id?: string | null }>(
-    chat: T
+    chat: T,
+    activate = true
   ): Promise<void> {
     if (!chat.id) return;
     const data = chat as Record<string, unknown>;
+    const hasDisplayName =
+      Object.hasOwn(data, "name") || Object.hasOwn(data, "subject");
+    const hasUnreadCount = Object.hasOwn(data, "unreadCount");
+    const hasConversationTimestamp = Object.hasOwn(
+      data,
+      "conversationTimestamp"
+    );
     const displayName =
       (typeof data.name === "string" && data.name) ||
       (typeof data.subject === "string" && data.subject) ||
       null;
     await this.pool.query(
       `INSERT INTO chats
-        (jid, display_name, is_group, unread_count, conversation_timestamp, raw)
-       VALUES ($1, $2, $3, $4, to_timestamp($5), $6)
+        (jid, display_name, is_group, unread_count, conversation_timestamp, raw, active)
+       VALUES ($1, $2, $3, $4, to_timestamp($5), $6, $10)
        ON CONFLICT (jid) DO UPDATE SET
-         display_name = COALESCE(EXCLUDED.display_name, chats.display_name),
+         display_name = CASE WHEN $7 THEN EXCLUDED.display_name ELSE chats.display_name END,
          is_group = EXCLUDED.is_group,
-         unread_count = EXCLUDED.unread_count,
-         conversation_timestamp = COALESCE(EXCLUDED.conversation_timestamp, chats.conversation_timestamp),
+         unread_count = CASE WHEN $8 THEN EXCLUDED.unread_count ELSE chats.unread_count END,
+         conversation_timestamp = CASE
+           WHEN $9 THEN EXCLUDED.conversation_timestamp
+           ELSE chats.conversation_timestamp
+         END,
+         active = CASE WHEN $10 THEN true ELSE chats.active END,
          raw = chats.raw || EXCLUDED.raw,
          updated_at = now()`,
       [
@@ -175,8 +187,35 @@ export class Repository {
         typeof data.conversationTimestamp === "number"
           ? data.conversationTimestamp
           : null,
-        chat
+        chat,
+        hasDisplayName,
+        hasUnreadCount,
+        hasConversationTimestamp,
+        activate
       ]
+    );
+  }
+
+  async deactivateChats(chatIds: string[]): Promise<void> {
+    if (chatIds.length === 0) return;
+    await this.pool.query(
+      `UPDATE chats
+       SET active=false, updated_at=now()
+       WHERE jid=ANY($1::text[])`,
+      [chatIds]
+    );
+  }
+
+  async setChatsSendable(chatIds: string[], sendable: boolean): Promise<void> {
+    if (chatIds.length === 0) return;
+    await this.pool.query(
+      `INSERT INTO chats (jid, is_group, active, sendable)
+       SELECT jid, true, false, $2
+       FROM unnest($1::text[]) AS value(jid)
+       ON CONFLICT (jid) DO UPDATE SET
+         sendable=EXCLUDED.sendable,
+         updated_at=now()`,
+      [chatIds, sendable]
     );
   }
 
@@ -188,6 +227,12 @@ export class Repository {
     const phoneNumber =
       typeof data.phoneNumber === "string" ? data.phoneNumber : null;
     const lid = typeof data.lid === "string" ? data.lid : null;
+    const hasName = Object.hasOwn(data, "name");
+    const hasNotify = Object.hasOwn(data, "notify");
+    const hasPhoneNumber = Object.hasOwn(data, "phoneNumber");
+    const hasUsername = Object.hasOwn(data, "username");
+    const hasVerifiedName = Object.hasOwn(data, "verifiedName");
+    const hasLid = Object.hasOwn(data, "lid");
     await this.pool.query(
       `INSERT INTO contacts (
          jid, display_name, notify_name, phone_number, username, verified_name,
@@ -195,12 +240,12 @@ export class Repository {
        )
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (jid) DO UPDATE SET
-         display_name = COALESCE(EXCLUDED.display_name, contacts.display_name),
-         notify_name = COALESCE(EXCLUDED.notify_name, contacts.notify_name),
-         phone_number = COALESCE(EXCLUDED.phone_number, contacts.phone_number),
-         username = COALESCE(EXCLUDED.username, contacts.username),
-         verified_name = COALESCE(EXCLUDED.verified_name, contacts.verified_name),
-         lid = COALESCE(EXCLUDED.lid, contacts.lid),
+         display_name = CASE WHEN $9 THEN EXCLUDED.display_name ELSE contacts.display_name END,
+         notify_name = CASE WHEN $10 THEN EXCLUDED.notify_name ELSE contacts.notify_name END,
+         phone_number = CASE WHEN $11 THEN EXCLUDED.phone_number ELSE contacts.phone_number END,
+         username = CASE WHEN $12 THEN EXCLUDED.username ELSE contacts.username END,
+         verified_name = CASE WHEN $13 THEN EXCLUDED.verified_name ELSE contacts.verified_name END,
+         lid = CASE WHEN $14 THEN EXCLUDED.lid ELSE contacts.lid END,
          raw = contacts.raw || EXCLUDED.raw,
          updated_at = now()`,
       [
@@ -211,7 +256,13 @@ export class Repository {
         typeof data.username === "string" ? data.username : null,
         typeof data.verifiedName === "string" ? data.verifiedName : null,
         lid,
-        contact
+        contact,
+        hasName,
+        hasNotify,
+        hasPhoneNumber,
+        hasUsername,
+        hasVerifiedName,
+        hasLid
       ]
     );
     if (lid && phoneNumber) {
@@ -580,6 +631,7 @@ export class Repository {
            candidate.updated_at DESC
          LIMIT 1
        ) ct ON true
+       WHERE c.active
        ORDER BY c.conversation_timestamp DESC NULLS LAST, c.jid
        LIMIT $1 OFFSET $2`,
       [limit + 1, offset]
@@ -638,6 +690,11 @@ export class Repository {
              coalesce(ct.verified_name, '')
            )
          ) > 0
+           AND coalesce(
+             nullif(ct.phone_number, ''),
+             nullif(mapping.phone_number, ''),
+             ct.jid
+           ) ~ '^([0-9]{6,15}@s[.]whatsapp[.]net|[0-9]+@lid)$'
        ),
        group_candidates AS (
          SELECT
@@ -655,6 +712,8 @@ export class Repository {
            c.updated_at
          FROM chats c
          WHERE c.is_group
+           AND c.sendable
+           AND c.jid ~ '^[0-9]+-[0-9]+@g[.]us$'
            AND position(lower($1) IN lower(coalesce(c.display_name, ''))) > 0
        ),
        candidates AS (
@@ -692,14 +751,46 @@ export class Repository {
     return result.rows.map(eventFromRow);
   }
 
+  async getEventReplayState(afterSequence: number): Promise<{
+    earliestSequence: number | null;
+    latestSequence: number;
+    replayTruncated: boolean;
+  }> {
+    const result = await this.pool.query<{
+      earliest_sequence: string | number | null;
+      latest_sequence: string | number | null;
+      last_deleted_sequence: string | number;
+    }>(
+      `SELECT
+         min(e.sequence) AS earliest_sequence,
+         max(e.sequence) AS latest_sequence,
+         coalesce(s.last_deleted_sequence, 0) AS last_deleted_sequence
+       FROM event_outbox e
+       RIGHT JOIN event_retention_state s ON s.singleton
+       GROUP BY s.last_deleted_sequence`
+    );
+    const row = result.rows[0];
+    const earliest =
+      row?.earliest_sequence == null ? null : Number(row.earliest_sequence);
+    const latest = row?.latest_sequence == null ? 0 : Number(row.latest_sequence);
+    const lastDeleted = Number(row?.last_deleted_sequence ?? 0);
+    return {
+      earliestSequence: earliest,
+      latestSequence: Math.max(latest, lastDeleted),
+      replayTruncated: afterSequence < lastDeleted
+    };
+  }
+
   async getIdempotency(key: string): Promise<{
     requestHash: string;
-    state: string;
+    state: "pending" | "completed" | "unknown";
     statusCode: number | null;
     response: unknown;
+    updatedAt: Date | string;
   } | null> {
     const result = await this.pool.query(
-      `SELECT request_hash AS "requestHash", state, status_code AS "statusCode", response
+      `SELECT request_hash AS "requestHash", state, status_code AS "statusCode",
+              response, updated_at AS "updatedAt"
        FROM send_idempotency WHERE idempotency_key=$1`,
       [key]
     );
@@ -719,7 +810,7 @@ export class Repository {
     key: string,
     statusCode: number,
     response: unknown,
-    state: "completed" | "failed"
+    state: "completed" | "unknown"
   ): Promise<void> {
     await this.pool.query(
       `UPDATE send_idempotency
@@ -729,19 +820,62 @@ export class Repository {
     );
   }
 
-  async cleanup(messageDays: number, eventDays: number): Promise<void> {
+  async deleteIdempotency(key: string): Promise<void> {
     await this.pool.query(
-      `DELETE FROM send_idempotency WHERE created_at < now() - interval '24 hours'`
+      "DELETE FROM send_idempotency WHERE idempotency_key=$1 AND state='pending'",
+      [key]
     );
-    await this.pool.query(
-      `DELETE FROM event_outbox WHERE created_at < now() - ($1 * interval '1 day')`,
-      [eventDays]
-    );
-    if (messageDays > 0) {
-      await this.pool.query(
-        `DELETE FROM messages WHERE sent_at < now() - ($1 * interval '1 day')`,
-        [messageDays]
+  }
+
+  async cleanup(
+    messageDays: number,
+    eventDays: number,
+    idempotencyDays: number
+  ): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (idempotencyDays > 0) {
+        await client.query(
+          `DELETE FROM send_idempotency
+           WHERE state <> 'pending'
+             AND updated_at < now() - ($1 * interval '1 day')`,
+          [idempotencyDays]
+        );
+      }
+      const deletedEvent = await client.query<{
+        last_deleted_sequence: string | number | null;
+      }>(
+        `WITH deleted AS (
+           DELETE FROM event_outbox
+           WHERE created_at < now() - ($1 * interval '1 day')
+           RETURNING sequence
+         )
+         SELECT max(sequence) AS last_deleted_sequence FROM deleted`,
+        [eventDays]
       );
+      const lastDeleted = deletedEvent.rows[0]?.last_deleted_sequence;
+      if (lastDeleted != null) {
+        await client.query(
+          `UPDATE event_retention_state
+           SET last_deleted_sequence=greatest(last_deleted_sequence, $1),
+               updated_at=now()
+           WHERE singleton`,
+          [lastDeleted]
+        );
+      }
+      if (messageDays > 0) {
+        await client.query(
+          `DELETE FROM messages WHERE sent_at < now() - ($1 * interval '1 day')`,
+          [messageDays]
+        );
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
   }
 

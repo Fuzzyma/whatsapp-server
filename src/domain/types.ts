@@ -35,6 +35,14 @@ export interface ApiEvent {
   data: ApiMessage | { id: string; deletedAt: string };
 }
 
+export interface ApiEventStreamStatus {
+  kind: "stream.status";
+  requestedAfterSequence: number;
+  earliestSequence: number | null;
+  latestSequence: number;
+  replayTruncated: boolean;
+}
+
 export interface NormalizedMessage {
   id: string;
   whatsappId: string;
